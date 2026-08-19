@@ -1,0 +1,290 @@
+/**
+ * Public contracts of the workflow engine.
+ *
+ * Everything a host application touches is declared here. The engine is domain-agnostic:
+ * it never references any concrete project, stores no foreign keys, and refers to external
+ * objects only through opaque string refs. Anything not exported from the package index is
+ * internal and may change without notice.
+ */
+
+/** The message object travelling along the edges, Node-RED style. `payload` is the main body. */
+export interface WorkflowMsg {
+  payload?: unknown;
+  [key: string]: unknown;
+}
+
+// ---------------------------------------------------------------------------
+// Spec: the graph as data
+// ---------------------------------------------------------------------------
+
+export interface WorkflowNodeSpec {
+  /** Unique within the spec. */
+  id: string;
+  /** A type registered in the NodeRegistry, e.g. `trigger.cron`, `http.request`. */
+  type: string;
+  name?: string;
+  /** Validated against the node type's `configSchema`. */
+  config?: Record<string, unknown>;
+  /** Canvas hint only; a spec without it is fully functional. */
+  ui?: { x: number; y: number };
+}
+
+export interface WorkflowEdgeSpec {
+  from: string;
+  /** Output port name for multi-output nodes; omitted means the default output. */
+  fromPort?: string;
+  to: string;
+}
+
+/** The graph itself. Where it is stored is the host's business (see WorkflowSpecProvider). */
+export interface WorkflowSpec {
+  id: string;
+  name?: string;
+  /** Monotonic; a running instance keeps the version it started with. */
+  version?: number;
+  active?: boolean;
+  nodes: WorkflowNodeSpec[];
+  edges: WorkflowEdgeSpec[];
+}
+
+/** Listing entry: enough to show a catalogue and to bind triggers without loading everything. */
+export interface WorkflowSpecRef {
+  id: string;
+  name?: string;
+  active?: boolean;
+  providerId: string;
+}
+
+/**
+ * The engine owns no spec tables: the host application registers providers (via the
+ * `workflowSpecProviders` collection) and the engine always reads through them.
+ */
+export interface WorkflowSpecProvider {
+  id: string;
+  listSpecs(): Promise<Array<Omit<WorkflowSpecRef, 'providerId'>>>;
+  getSpec(specId: string): Promise<WorkflowSpec | null>;
+  /**
+   * Optional: call the callback whenever a spec is created/updated/removed so the engine can
+   * rebind triggers. Without it changes take effect on the next explicit `rebindTriggers()`.
+   */
+  onChange?(listener: () => void): void;
+}
+
+// ---------------------------------------------------------------------------
+// Node types
+// ---------------------------------------------------------------------------
+
+export type NodeKind = 'trigger' | 'server' | 'external';
+
+export interface NodePorts {
+  /** Triggers have 0 inputs, everything else 1 (no fan-in in v1). */
+  inputs: 0 | 1;
+  /** Output port names in order; single-output nodes declare `['out']`. */
+  outputs: string[];
+}
+
+export interface WorkflowLogger {
+  debug(message: string, meta?: Record<string, unknown>): void;
+  info(message: string, meta?: Record<string, unknown>): void;
+  warn(message: string, meta?: Record<string, unknown>): void;
+  error(message: string, meta?: Record<string, unknown>): void;
+}
+
+/** Everything a node sees while executing. */
+export interface NodeContext {
+  msg: WorkflowMsg;
+  config: Record<string, unknown>;
+  specId: string;
+  runId: string;
+  nodeId: string;
+  logger: WorkflowLogger;
+  /** Durable key-value shared between runs/workflows (scope decided by the caller). */
+  store: {
+    get(key: string): Promise<unknown>;
+    set(key: string, value: unknown): Promise<void>;
+  };
+  /** Emit a fact onto the event bus (may trigger other workflows). */
+  emit(eventKey: string, payload: unknown): void;
+  /** Host services seam — permissions, secrets, notifications. */
+  host: WorkflowHost;
+}
+
+/** Ask the engine to park the run and come back later; not an error. */
+export interface NodeDefer {
+  until: Date;
+  reason: string;
+}
+
+export type NodeResult =
+  | { msg: WorkflowMsg; /** Output port name; omitted means the default (first) output. */ output?: string }
+  | { defer: NodeDefer };
+
+/** Trusted layer code, executed in-process. The engine applies the timeout. */
+export interface NodeExecutor {
+  execute(ctx: NodeContext): Promise<NodeResult>;
+}
+
+/** Opaque correlation handle for work done outside the engine (e.g. a job on a worker). */
+export type ExternalRef = string;
+
+/**
+ * A node whose work is performed by an external system. The engine dispatches and then waits —
+ * possibly across restarts — for `WorkflowEngine.completeExternal(ref, ...)`. The engine never
+ * knows who executes.
+ */
+export interface ExternalNodeExecutor {
+  dispatch(ctx: NodeContext): Promise<ExternalRef>;
+}
+
+/** Handed to a trigger node when the engine binds it to a saved, active spec. */
+export interface TriggerBindingContext {
+  /** Deterministic: `flow:<specId>:<nodeId>` — safe to use as an emitter listener key. */
+  listenerKey: string;
+  specId: string;
+  nodeId: string;
+  config: Record<string, unknown>;
+  eventBus: WorkflowEventBus;
+  host: WorkflowHost;
+  /** Start a run of the owning spec from this trigger node. */
+  fire(msg: WorkflowMsg): Promise<void>;
+}
+
+export interface TriggerNodeBinder {
+  bind(ctx: TriggerBindingContext): Promise<void> | void;
+  unbind(ctx: TriggerBindingContext): Promise<void> | void;
+}
+
+/**
+ * Registration of one node type — contributed through the `workflowNodes` collection.
+ * Exactly one of `executor` / `external` / `trigger` must be present, matching `kind`.
+ */
+export interface NodeTypeDefinition {
+  type: string;
+  name: string;
+  description?: string;
+  /** Palette grouping in the editor. */
+  category?: string;
+  kind: NodeKind;
+  /** JSON schema of `config`; also drives the editor form. */
+  configSchema?: Record<string, unknown>;
+  ports: NodePorts;
+  /** Permission token checked through WorkflowHost.checkPermission when a user edits/uses it. */
+  permission?: string;
+  executor?: NodeExecutor;
+  external?: ExternalNodeExecutor;
+  trigger?: TriggerNodeBinder;
+}
+
+// ---------------------------------------------------------------------------
+// Event bus
+// ---------------------------------------------------------------------------
+
+export interface WorkflowEventDescriptor {
+  key: string;
+  name?: string;
+  description?: string;
+}
+
+/**
+ * Thin facade over the host's emitter so the engine depends on an interface, not on a concrete
+ * event system. The default implementation wraps `AppManager.emitter`.
+ */
+export interface WorkflowEventBus {
+  emit(eventKey: string, payload: unknown): void;
+  /** Returns an unsubscribe function. */
+  on(eventKey: string, listener: (payload: unknown) => void): () => void;
+  /** Catalogue for the trigger palette. */
+  catalog(): WorkflowEventDescriptor[];
+}
+
+// ---------------------------------------------------------------------------
+// Host seam
+// ---------------------------------------------------------------------------
+
+/**
+ * The single point through which the host application gives the engine anything of its own.
+ * A new engine need is solved by extending this interface or a collection — never by importing
+ * host code.
+ */
+export interface WorkflowHost {
+  checkPermission(userId: string | number | null, token: string): Promise<boolean>;
+  /** Secrets resolve at execution time (e.g. app-manager settings); never stored in specs. */
+  resolveSecret(key: string): Promise<string | undefined>;
+  /** "A person may care" — the host decides where it goes (activity feed, push, log). */
+  notify(event: { type: string; message: string; meta?: Record<string, unknown> }): Promise<void>;
+  /** Clock indirection for tests. */
+  now(): Date;
+}
+
+// ---------------------------------------------------------------------------
+// Run state
+// ---------------------------------------------------------------------------
+
+export type WorkflowRunStatus =
+  | 'running'
+  | 'waiting_external'
+  | 'deferred'
+  | 'succeeded'
+  | 'failed'
+  | 'cancelled';
+
+export interface WorkflowNodeRunRecord {
+  nodeId: string;
+  type: string;
+  status: 'running' | 'succeeded' | 'failed' | 'deferred';
+  startedAt: Date;
+  finishedAt?: Date;
+  /** The msg as it left this node — the run's trace. */
+  output?: WorkflowMsg;
+  error?: string;
+}
+
+export interface WorkflowRunRecord {
+  id: string;
+  specId: string;
+  providerId: string;
+  specVersion?: number;
+  status: WorkflowRunStatus;
+  /** Node id of the trigger (or 'manual'). */
+  trigger: string;
+  msg: WorkflowMsg;
+  /** Node currently executing or waiting. */
+  currentNodeId?: string;
+  /** Set while status is `waiting_external`. */
+  externalRef?: ExternalRef;
+  /** Set while status is `deferred`. */
+  waitingUntil?: Date;
+  waitingReason?: string;
+  error?: string;
+  startedAt: Date;
+  finishedAt?: Date;
+  nodeRuns: WorkflowNodeRunRecord[];
+}
+
+/**
+ * Persistence seam for run state. The engine ships only an in-memory implementation; a host that
+ * needs durability across restarts contributes its own through the `workflowRunStore` collection.
+ */
+export interface WorkflowRunStore {
+  create(run: WorkflowRunRecord): Promise<void>;
+  update(run: WorkflowRunRecord): Promise<void>;
+  get(runId: string): Promise<WorkflowRunRecord | null>;
+  listActive(): Promise<WorkflowRunRecord[]>;
+  findByExternalRef(ref: ExternalRef): Promise<WorkflowRunRecord | null>;
+}
+
+/** Durable key-value (Node-RED context analogue). Same contribution rule as WorkflowRunStore. */
+export interface WorkflowDataStore {
+  get(scope: string, key: string): Promise<unknown>;
+  set(scope: string, key: string, value: unknown): Promise<void>;
+}
+
+// ---------------------------------------------------------------------------
+// Validation
+// ---------------------------------------------------------------------------
+
+export interface WorkflowSpecError {
+  /** Node or edge the problem is about, when attributable. */
+  nodeId?: string;
+  message: string;
+}

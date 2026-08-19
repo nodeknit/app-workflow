@@ -1,0 +1,363 @@
+import { randomUUID } from 'crypto';
+import type { NodeRegistry } from './NodeRegistry';
+import { validateWorkflowSpec } from './validation';
+import type {
+  ExternalRef,
+  NodeContext,
+  NodeResult,
+  NodeTypeDefinition,
+  TriggerBindingContext,
+  WorkflowDataStore,
+  WorkflowEventBus,
+  WorkflowHost,
+  WorkflowLogger,
+  WorkflowMsg,
+  WorkflowRunRecord,
+  WorkflowRunStore,
+  WorkflowSpec,
+  WorkflowSpecProvider,
+  WorkflowSpecRef,
+} from './types';
+
+export interface WorkflowEngineOptions {
+  /** Timeout the engine applies around every in-process (`server`) node. */
+  nodeTimeoutMs?: number;
+}
+
+interface EngineDeps {
+  registry: NodeRegistry;
+  runStore: WorkflowRunStore;
+  dataStore: WorkflowDataStore;
+  eventBus: WorkflowEventBus;
+  host: WorkflowHost;
+  logger: WorkflowLogger;
+  options?: WorkflowEngineOptions;
+}
+
+const DEFAULT_NODE_TIMEOUT_MS = 30_000;
+
+/**
+ * The orchestrator: walks a run along the edges of an acyclic graph.
+ *
+ * Skeleton scope (deliberate): sequential walk, `server` nodes in-process under a timeout,
+ * `external` nodes park the run until `completeExternal()`, `defer` parks it on a timer.
+ * Durable recovery of parked runs after a restart is the run store's contract and is exercised
+ * by `resume()` — with the default in-memory store there is simply nothing to recover.
+ */
+export class WorkflowEngine {
+  private readonly providers = new Map<string, WorkflowSpecProvider>();
+  private readonly boundTriggers = new Map<string, TriggerBindingContext>();
+  private readonly deferTimers = new Map<string, NodeJS.Timeout>();
+  private stopped = false;
+
+  constructor(private readonly deps: EngineDeps) {}
+
+  // -- spec providers -------------------------------------------------------
+
+  addSpecProvider(provider: WorkflowSpecProvider): void {
+    this.providers.set(provider.id, provider);
+    provider.onChange?.(() => void this.rebindTriggers().catch((err) =>
+      this.deps.logger.error('Trigger rebind after spec change failed', { error: String(err) })));
+  }
+
+  removeSpecProvider(providerId: string): void {
+    this.providers.delete(providerId);
+  }
+
+  async listSpecs(): Promise<WorkflowSpecRef[]> {
+    const refs: WorkflowSpecRef[] = [];
+    for (const provider of this.providers.values()) {
+      for (const ref of await provider.listSpecs()) refs.push({ ...ref, providerId: provider.id });
+    }
+    return refs;
+  }
+
+  async getSpec(providerId: string, specId: string): Promise<WorkflowSpec | null> {
+    return (await this.providers.get(providerId)?.getSpec(specId)) ?? null;
+  }
+
+  // -- triggers -------------------------------------------------------------
+
+  /**
+   * Drop all trigger bindings and rebuild them from every provider's active specs.
+   * Called on mount, on provider change notifications, and available to hosts after bulk edits.
+   */
+  async rebindTriggers(): Promise<void> {
+    for (const binding of this.boundTriggers.values()) await this.unbindTrigger(binding);
+    this.boundTriggers.clear();
+
+    for (const ref of await this.listSpecs()) {
+      if (ref.active === false) continue;
+      const spec = await this.getSpec(ref.providerId, ref.id);
+      if (!spec) continue;
+      for (const node of spec.nodes) {
+        const def = this.deps.registry.get(node.type);
+        if (def?.kind !== 'trigger' || !def.trigger) continue;
+        const binding: TriggerBindingContext = {
+          listenerKey: `flow:${spec.id}:${node.id}`,
+          specId: spec.id,
+          nodeId: node.id,
+          config: node.config ?? {},
+          eventBus: this.deps.eventBus,
+          host: this.deps.host,
+          fire: async (msg) => { await this.start(ref.providerId, spec.id, { trigger: node.id, msg }); },
+        };
+        try {
+          await def.trigger.bind(binding);
+          this.boundTriggers.set(binding.listenerKey, binding);
+        } catch (err) {
+          this.deps.logger.error(`Failed to bind trigger ${binding.listenerKey}`, { error: String(err) });
+        }
+      }
+    }
+  }
+
+  private async unbindTrigger(binding: TriggerBindingContext): Promise<void> {
+    const spec = await this.findSpecAnywhere(binding.specId);
+    const def = spec && this.deps.registry.get(spec.nodes.find((n) => n.id === binding.nodeId)?.type ?? '');
+    try {
+      await def?.trigger?.unbind(binding);
+    } catch (err) {
+      this.deps.logger.warn(`Failed to unbind trigger ${binding.listenerKey}`, { error: String(err) });
+    }
+  }
+
+  private async findSpecAnywhere(specId: string): Promise<WorkflowSpec | null> {
+    for (const provider of this.providers.values()) {
+      const spec = await provider.getSpec(specId);
+      if (spec) return spec;
+    }
+    return null;
+  }
+
+  // -- runs -----------------------------------------------------------------
+
+  /** Start a run from a trigger node (or `trigger: 'manual'` from the first startable node). */
+  async start(
+    providerId: string,
+    specId: string,
+    opts: { trigger?: string; msg?: WorkflowMsg } = {},
+  ): Promise<WorkflowRunRecord> {
+    const spec = await this.getSpec(providerId, specId);
+    if (!spec) throw new Error(`Workflow spec "${specId}" not found in provider "${providerId}"`);
+    const problems = validateWorkflowSpec(spec, this.deps.registry);
+    if (problems.length) {
+      throw new Error(`Workflow spec "${specId}" is invalid: ${problems.map((p) => p.message).join('; ')}`);
+    }
+
+    const startNodeId = opts.trigger && opts.trigger !== 'manual'
+      ? opts.trigger
+      : this.defaultStartNode(spec);
+    if (!startNodeId || !spec.nodes.some((n) => n.id === startNodeId)) {
+      throw new Error(`Workflow spec "${specId}" has no start node "${startNodeId ?? '<none>'}"`);
+    }
+
+    const run: WorkflowRunRecord = {
+      id: randomUUID(),
+      specId,
+      providerId,
+      specVersion: spec.version,
+      status: 'running',
+      trigger: opts.trigger ?? 'manual',
+      msg: opts.msg ?? {},
+      startedAt: this.deps.host.now(),
+      nodeRuns: [],
+    };
+    await this.deps.runStore.create(run);
+    // Fire-and-forget on purpose: a trigger's fire() must not wait for the whole graph.
+    void this.advance(run, spec, this.successorsOf(spec, startNodeId, undefined), run.msg)
+      .catch((err) => this.failRun(run, String(err)));
+    return run;
+  }
+
+  async cancel(runId: string): Promise<void> {
+    const run = await this.deps.runStore.get(runId);
+    if (!run || run.finishedAt) return;
+    this.clearDeferTimer(runId);
+    run.status = 'cancelled';
+    run.finishedAt = this.deps.host.now();
+    await this.deps.runStore.update(run);
+  }
+
+  /** The external system reports the outcome of a dispatched `external` node. */
+  async completeExternal(ref: ExternalRef, outcome: { msg?: WorkflowMsg; output?: string; error?: string }): Promise<void> {
+    const run = await this.deps.runStore.findByExternalRef(ref);
+    if (!run || run.status !== 'waiting_external' || !run.currentNodeId) {
+      this.deps.logger.warn(`completeExternal for unknown/finished ref "${ref}"`);
+      return;
+    }
+    const spec = await this.getSpec(run.providerId, run.specId);
+    if (!spec) return this.failRun(run, `Spec "${run.specId}" disappeared while waiting for "${ref}"`);
+
+    const nodeRun = run.nodeRuns.find((n) => n.nodeId === run.currentNodeId && !n.finishedAt);
+    run.externalRef = undefined;
+    if (outcome.error) {
+      if (nodeRun) Object.assign(nodeRun, { status: 'failed', finishedAt: this.deps.host.now(), error: outcome.error });
+      return this.failRun(run, outcome.error);
+    }
+    const msg = outcome.msg ?? run.msg;
+    if (nodeRun) Object.assign(nodeRun, { status: 'succeeded', finishedAt: this.deps.host.now(), output: msg });
+    run.status = 'running';
+    await this.deps.runStore.update(run);
+    await this.advance(run, spec, this.successorsOf(spec, run.currentNodeId, outcome.output), msg);
+  }
+
+  /** Re-arm defer timers for parked runs after a restart (meaningful with a durable store). */
+  async resume(): Promise<void> {
+    for (const run of await this.deps.runStore.listActive()) {
+      if (run.status === 'deferred' && run.waitingUntil && run.currentNodeId) {
+        this.armDeferTimer(run);
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    for (const timer of this.deferTimers.values()) clearTimeout(timer);
+    this.deferTimers.clear();
+    for (const binding of this.boundTriggers.values()) await this.unbindTrigger(binding);
+    this.boundTriggers.clear();
+  }
+
+  // -- internals ------------------------------------------------------------
+
+  private defaultStartNode(spec: WorkflowSpec): string | undefined {
+    const withIncoming = new Set(spec.edges.map((e) => e.to));
+    return spec.nodes.find((n) => !withIncoming.has(n.id))?.id;
+  }
+
+  private successorsOf(spec: WorkflowSpec, nodeId: string, port: string | undefined): string[] {
+    const def = this.deps.registry.get(spec.nodes.find((n) => n.id === nodeId)?.type ?? '');
+    const defaultPort = def?.ports.outputs[0];
+    return spec.edges
+      .filter((e) => e.from === nodeId && (e.fromPort ?? defaultPort) === (port ?? defaultPort))
+      .map((e) => e.to);
+  }
+
+  /** Sequentially execute `queue` and everything it fans out to, mutating and saving `run`. */
+  private async advance(run: WorkflowRunRecord, spec: WorkflowSpec, queue: string[], msg: WorkflowMsg): Promise<void> {
+    const pending: Array<{ nodeId: string; msg: WorkflowMsg }> = queue.map((nodeId) => ({ nodeId, msg }));
+    while (pending.length) {
+      if (this.stopped) return;
+      const current = await this.deps.runStore.get(run.id);
+      if (current?.status === 'cancelled') return;
+
+      const { nodeId, msg: input } = pending.shift()!;
+      const node = spec.nodes.find((n) => n.id === nodeId)!;
+      const def = this.deps.registry.get(node.type)!;
+      run.currentNodeId = nodeId;
+      run.nodeRuns.push({ nodeId, type: node.type, status: 'running', startedAt: this.deps.host.now() });
+      await this.deps.runStore.update(run);
+      const nodeRun = run.nodeRuns[run.nodeRuns.length - 1];
+      const ctx = this.buildContext(run, node.id, node.config ?? {}, input);
+
+      if (def.kind === 'external' && def.external) {
+        run.externalRef = await def.external.dispatch(ctx);
+        run.status = 'waiting_external';
+        await this.deps.runStore.update(run);
+        return; // the walk continues from completeExternal()
+      }
+
+      let result: NodeResult;
+      try {
+        result = await this.executeWithTimeout(def, ctx);
+      } catch (err) {
+        Object.assign(nodeRun, { status: 'failed', finishedAt: this.deps.host.now(), error: String(err) });
+        return this.failRun(run, `Node "${nodeId}" failed: ${String(err)}`);
+      }
+
+      if ('defer' in result) {
+        Object.assign(nodeRun, { status: 'deferred', finishedAt: this.deps.host.now() });
+        run.status = 'deferred';
+        run.waitingUntil = result.defer.until;
+        run.waitingReason = result.defer.reason;
+        await this.deps.runStore.update(run);
+        this.armDeferTimer(run);
+        return; // the walk re-enters this node when the timer fires
+      }
+
+      Object.assign(nodeRun, { status: 'succeeded', finishedAt: this.deps.host.now(), output: result.msg });
+      run.msg = result.msg;
+      await this.deps.runStore.update(run);
+      for (const next of this.successorsOf(spec, nodeId, result.output)) {
+        pending.push({ nodeId: next, msg: result.msg });
+      }
+    }
+    run.status = 'succeeded';
+    run.currentNodeId = undefined;
+    run.finishedAt = this.deps.host.now();
+    await this.deps.runStore.update(run);
+  }
+
+  private async executeWithTimeout(def: NodeTypeDefinition, ctx: NodeContext): Promise<NodeResult> {
+    if (!def.executor) throw new Error(`Node type "${def.type}" has no server executor`);
+    const timeoutMs = this.deps.options?.nodeTimeoutMs ?? DEFAULT_NODE_TIMEOUT_MS;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return await Promise.race([
+        def.executor.execute(ctx),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`timed out after ${timeoutMs}ms`)), timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private buildContext(run: WorkflowRunRecord, nodeId: string, config: Record<string, unknown>, msg: WorkflowMsg): NodeContext {
+    const scope = `workflow:${run.specId}`;
+    return {
+      msg,
+      config,
+      specId: run.specId,
+      runId: run.id,
+      nodeId,
+      logger: this.deps.logger,
+      store: {
+        get: (key) => this.deps.dataStore.get(scope, key),
+        set: (key, value) => this.deps.dataStore.set(scope, key, value),
+      },
+      emit: (eventKey, payload) => this.deps.eventBus.emit(eventKey, payload),
+      host: this.deps.host,
+    };
+  }
+
+  private armDeferTimer(run: WorkflowRunRecord): void {
+    this.clearDeferTimer(run.id);
+    const delay = Math.max(0, (run.waitingUntil?.getTime() ?? 0) - this.deps.host.now().getTime());
+    const timer = setTimeout(() => {
+      void this.resumeDeferred(run.id).catch((err) =>
+        this.deps.logger.error(`Deferred run ${run.id} failed to resume`, { error: String(err) }));
+    }, delay);
+    timer.unref?.();
+    this.deferTimers.set(run.id, timer);
+  }
+
+  private clearDeferTimer(runId: string): void {
+    const timer = this.deferTimers.get(runId);
+    if (timer) clearTimeout(timer);
+    this.deferTimers.delete(runId);
+  }
+
+  private async resumeDeferred(runId: string): Promise<void> {
+    this.deferTimers.delete(runId);
+    const run = await this.deps.runStore.get(runId);
+    if (!run || run.status !== 'deferred' || !run.currentNodeId) return;
+    const spec = await this.getSpec(run.providerId, run.specId);
+    if (!spec) return this.failRun(run, `Spec "${run.specId}" disappeared while deferred`);
+    run.status = 'running';
+    run.waitingUntil = undefined;
+    run.waitingReason = undefined;
+    await this.deps.runStore.update(run);
+    await this.advance(run, spec, [run.currentNodeId], run.msg);
+  }
+
+  private async failRun(run: WorkflowRunRecord, error: string): Promise<void> {
+    run.status = 'failed';
+    run.error = error;
+    run.finishedAt = this.deps.host.now();
+    await this.deps.runStore.update(run);
+    await this.deps.host.notify({ type: 'workflow.run.failed', message: `Workflow ${run.specId}: ${error}`, meta: { runId: run.id } });
+  }
+}

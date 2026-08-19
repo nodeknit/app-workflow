@@ -1,0 +1,30 @@
+{
+  "name": "@nodeknit/app-workflow",
+  "appId": "app-workflow",
+  "appName": "App Workflow",
+  "description": "Generic acyclic workflow engine for NodeKnit app-manager projects. Hosts contribute node types, flow specs and a WorkflowHost through collections; the engine itself knows nothing about any domain.",
+  "version": "0.1.0",
+  "main": "dist/index.js",
+  "type": "module",
+  "types": "dist/index.d.ts",
+  "typings": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "package:prepare": "node ./scripts/prepare-package.mjs"
+  },
+  "peerDependencies": {
+    "@nodeknit/app-manager": "*"
+  },
+  "devDependencies": {
+    "@nodeknit/app-manager": "*",
+    "@types/node": "^20.10.0",
+    "typescript": "^5.3.0"
+  }
+}
