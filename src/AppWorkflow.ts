@@ -1,4 +1,5 @@
-import { AbstractApp, AppManager, CollectionHandler } from '@nodeknit/app-manager';
+import { AbstractApp, AppManager, Collection, CollectionHandler } from '@nodeknit/app-manager';
+import type { AdminizerRouteMiddleware } from '@nodeknit/app-adminizer';
 import { AppManagerEventBus } from './WorkflowEventBus';
 import { WorkflowEngine } from './WorkflowEngine';
 import { DefaultWorkflowHost } from './WorkflowHost';
@@ -10,6 +11,7 @@ import {
 } from './collections';
 import { workflowEngineHolder } from './engineHolder';
 import { nodeRegistry } from './NodeRegistry';
+import { workflowRoutes } from './routes';
 import { InMemoryDataStore, InMemoryRunStore } from './stores';
 import type { WorkflowLogger } from './types';
 
@@ -26,12 +28,24 @@ export class WorkflowNodeTimeoutSetting {
  * The workflow engine as an app-manager application. Domain-agnostic on purpose: it must mount
  * and run in a bare app-manager project. Everything project-specific arrives through the four
  * collections (`workflowNodes`, `workflowSpecProviders`, `workflowHost`, `workflowStores`).
+ *
+ * The Adminizer canvas used to be a second app (`app-workflow-admin`) so that a headless project
+ * could mount the engine without pulling in a panel. It lives here now: two packages meant two
+ * things to publish and keep in version lockstep for one feature, which cost more than the split
+ * saved. The canvas is still only *routes* — `adminizerMiddlewares` below plus two React entries
+ * under `adminizer/modules/`, built by the host's Vite — and `@nodeknit/app-adminizer` stays a
+ * peer dependency, so a headless host that never enables the panel still just gets the engine.
  */
 export class AppWorkflow extends AbstractApp {
   readonly appId = 'app-workflow';
   readonly name = 'Workflow Engine';
 
-  settings = [WorkflowNodeTimeoutSetting];
+  @Collection
+  settings: any[] = [WorkflowNodeTimeoutSetting];
+
+  /** `/dashboard/workflows` (list) and `/dashboard/workflow` (editor). */
+  @Collection
+  adminizerMiddlewares: AdminizerRouteMiddleware[] = workflowRoutes;
 
   private engine?: WorkflowEngine;
 
@@ -62,7 +76,13 @@ export class AppWorkflow extends AbstractApp {
     if (!holder.host) {
       logger.warn('No workflowHost contributed; using the restrictive default host');
     }
-    const timeoutSetting = Number(this.appManager.settingStorage?.get(WorkflowNodeTimeoutSetting));
+    // A host may run without the settings subsystem at all; the built-in default then applies.
+    let timeoutSetting = NaN;
+    try {
+      timeoutSetting = Number(this.appManager.settingStorage?.get(WorkflowNodeTimeoutSetting));
+    } catch {
+      timeoutSetting = NaN;
+    }
 
     this.engine = new WorkflowEngine({
       registry: nodeRegistry,
@@ -77,6 +97,7 @@ export class AppWorkflow extends AbstractApp {
     await this.engine.resume();
     await this.engine.rebindTriggers();
     logger.info(`ready. Node types: ${nodeRegistry.list().length}`);
+    logger.info('canvas at /dashboard/workflows (list) and /dashboard/workflow (editor)');
   }
 
   async unmount(): Promise<void> {

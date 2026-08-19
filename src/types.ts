@@ -47,22 +47,48 @@ export interface WorkflowSpec {
   edges: WorkflowEdgeSpec[];
 }
 
+/**
+ * Where a flow "belongs" in the host's own data, when it belongs anywhere. Purely descriptive:
+ * it lets a host model's page link to the editor and the editor label a flow by its owner, with
+ * no foreign key and no knowledge of the model on the engine side.
+ */
+export interface WorkflowSpecEntity {
+  /** Host-defined kind, e.g. a model name. */
+  model?: string;
+  /** Primary key of that record, as a string. */
+  id?: string;
+  label?: string;
+  /** Where that record is administered, if the host has such a page. */
+  url?: string;
+}
+
 /** Listing entry: enough to show a catalogue and to bind triggers without loading everything. */
 export interface WorkflowSpecRef {
   id: string;
   name?: string;
   active?: boolean;
   providerId: string;
+  entity?: WorkflowSpecEntity;
 }
 
 /**
  * The engine owns no spec tables: the host application registers providers (via the
  * `workflowSpecProviders` collection) and the engine always reads through them.
+ *
+ * Reads are mandatory, writes are not: a provider that implements `saveSpec` is editable in the
+ * UI, one that does not is shown read-only. That is how a flow shipped as a file and a flow
+ * stored in the host's database can sit in the same list.
  */
 export interface WorkflowSpecProvider {
   id: string;
+  /** Human name of the source, for the UI. */
+  name?: string;
   listSpecs(): Promise<Array<Omit<WorkflowSpecRef, 'providerId'>>>;
   getSpec(specId: string): Promise<WorkflowSpec | null>;
+  /** Persist an edited graph. The engine validates before calling and rebinds triggers after. */
+  saveSpec?(spec: WorkflowSpec): Promise<WorkflowSpec>;
+  createSpec?(input: { name: string }): Promise<WorkflowSpec>;
+  deleteSpec?(specId: string): Promise<void>;
   /**
    * Optional: call the callback whenever a spec is created/updated/removed so the engine can
    * rebind triggers. Without it changes take effect on the next explicit `rebindTriggers()`.
@@ -165,8 +191,23 @@ export interface NodeTypeDefinition {
   /** Palette grouping in the editor. */
   category?: string;
   kind: NodeKind;
-  /** JSON schema of `config`; also drives the editor form. */
+  /** JSON schema of `config`; also drives the editor's generated form. */
   configSchema?: Record<string, unknown>;
+  /**
+   * Optional custom editor for this node's config, supplied as a separate browser bundle the way
+   * the panel loads a screen: `(await import(url)).default` is a component, and the editor hands
+   * it the node's config plus an `onChange`. The generated form is used when this is absent, so a
+   * layer pays for a bespoke editor only where a schema genuinely cannot express one (a code
+   * editor, a repository picker, a two-pane mapper).
+   *
+   * The engine never loads it — this is an opaque URL travelling to whatever panel is in use.
+   */
+  ui?: {
+    /** URL of an ES module whose default export is a React component. */
+    module: string;
+    /** Optional stylesheet URL, injected once, same convention as the panel's own loader. */
+    css?: string;
+  };
   ports: NodePorts;
   /** Permission token checked through WorkflowHost.checkPermission when a user edits/uses it. */
   permission?: string;
@@ -271,6 +312,8 @@ export interface WorkflowRunStore {
   get(runId: string): Promise<WorkflowRunRecord | null>;
   listActive(): Promise<WorkflowRunRecord[]>;
   findByExternalRef(ref: ExternalRef): Promise<WorkflowRunRecord | null>;
+  /** History for one flow, newest first. Without it the UI shows active runs only. */
+  listBySpec?(specId: string, limit: number): Promise<WorkflowRunRecord[]>;
 }
 
 /** Durable key-value (Node-RED context analogue). Same contribution rule as WorkflowRunStore. */

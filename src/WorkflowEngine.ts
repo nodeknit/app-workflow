@@ -48,6 +48,7 @@ export class WorkflowEngine {
   private readonly providers = new Map<string, WorkflowSpecProvider>();
   private readonly boundTriggers = new Map<string, TriggerBindingContext>();
   private readonly deferTimers = new Map<string, NodeJS.Timeout>();
+  private rebindScheduled = false;
   private stopped = false;
 
   constructor(private readonly deps: EngineDeps) {}
@@ -56,8 +57,21 @@ export class WorkflowEngine {
 
   addSpecProvider(provider: WorkflowSpecProvider): void {
     this.providers.set(provider.id, provider);
-    provider.onChange?.(() => void this.rebindTriggers().catch((err) =>
-      this.deps.logger.error('Trigger rebind after spec change failed', { error: String(err) })));
+    provider.onChange?.(() => this.scheduleRebind());
+    // A layer contributing its provider mounts after the engine, so binding cannot be left to
+    // the one rebind at startup — the triggers of its flows would never arm.
+    this.scheduleRebind();
+  }
+
+  /** Coalesce the rebinds several providers arriving together would each ask for. */
+  private scheduleRebind(): void {
+    if (this.rebindScheduled || this.stopped) return;
+    this.rebindScheduled = true;
+    setTimeout(() => {
+      this.rebindScheduled = false;
+      void this.rebindTriggers().catch((err) =>
+        this.deps.logger.error('Trigger rebind failed', { error: String(err) }));
+    }, 0).unref?.();
   }
 
   removeSpecProvider(providerId: string): void {
@@ -74,6 +88,77 @@ export class WorkflowEngine {
 
   async getSpec(providerId: string, specId: string): Promise<WorkflowSpec | null> {
     return (await this.providers.get(providerId)?.getSpec(specId)) ?? null;
+  }
+
+  getSpecProvider(providerId: string): WorkflowSpecProvider | undefined {
+    return this.providers.get(providerId);
+  }
+
+  /**
+   * Validate and persist an edited graph, then rebind triggers so the change is live at once —
+   * there is no "deploy a spec" step. A provider without `saveSpec` is read-only.
+   */
+  async saveSpec(providerId: string, spec: WorkflowSpec): Promise<WorkflowSpec> {
+    const provider = this.requireWritableProvider(providerId, 'saveSpec');
+    const problems = validateWorkflowSpec(spec, this.deps.registry);
+    if (problems.length) {
+      const error: Error & { problems?: typeof problems } = new Error(
+        `Workflow spec is invalid: ${problems.map((p) => p.message).join('; ')}`,
+      );
+      error.problems = problems;
+      throw error;
+    }
+    const saved = await provider.saveSpec!(spec);
+    await this.rebindTriggers();
+    return saved;
+  }
+
+  async createSpec(providerId: string, input: { name: string }): Promise<WorkflowSpec> {
+    const provider = this.requireWritableProvider(providerId, 'createSpec');
+    const created = await provider.createSpec!(input);
+    await this.rebindTriggers();
+    return created;
+  }
+
+  async deleteSpec(providerId: string, specId: string): Promise<void> {
+    const provider = this.requireWritableProvider(providerId, 'deleteSpec');
+    await provider.deleteSpec!(specId);
+    await this.rebindTriggers();
+  }
+
+  private requireWritableProvider(
+    providerId: string,
+    capability: 'saveSpec' | 'createSpec' | 'deleteSpec',
+  ): WorkflowSpecProvider {
+    const provider = this.providers.get(providerId);
+    if (!provider) throw new Error(`Unknown workflow spec provider "${providerId}"`);
+    if (typeof provider[capability] !== 'function') {
+      throw new Error(`Spec provider "${providerId}" is read-only (no ${capability})`);
+    }
+    return provider;
+  }
+
+  async getRun(runId: string): Promise<WorkflowRunRecord | null> {
+    return this.deps.runStore.get(runId);
+  }
+
+  /** Newest runs of one flow; falls back to the active ones when the store keeps no history. */
+  async listRuns(specId: string, limit = 20): Promise<WorkflowRunRecord[]> {
+    if (this.deps.runStore.listBySpec) return this.deps.runStore.listBySpec(specId, limit);
+    return (await this.deps.runStore.listActive()).filter((run) => run.specId === specId).slice(0, limit);
+  }
+
+  /** Validate without saving — the editor lints on every change. */
+  validate(spec: WorkflowSpec) {
+    return validateWorkflowSpec(spec, this.deps.registry);
+  }
+
+  get eventBus(): WorkflowEventBus {
+    return this.deps.eventBus;
+  }
+
+  get registry(): NodeRegistry {
+    return this.deps.registry;
   }
 
   // -- triggers -------------------------------------------------------------
