@@ -1,0 +1,53 @@
+name: Publish Package to GitHub Packages (commit)
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          registry-url: 'https://npm.pkg.github.com'
+          scope: '@nodeknit'
+          always-auth: true
+
+      # The @nodeknit devDependencies live in GitHub Packages, so auth has to be in place before
+      # the install rather than only before the publish.
+      - name: Install dependencies
+        run: npm install
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build package
+        run: npm run build
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Compiles dist/ and copies the Adminizer canvas next to it: that TSX is built by the host's
+      # Vite, so it never lands in dist on its own and the package would ship without screens.
+      - name: Prepare package contents
+        run: npm run package:prepare
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve publish version
+        run: npm run package:version
+        env:
+          PACKAGE_CHANNEL: commit
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish package
+        run: npm publish --tag commit
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        working-directory: ./dist
