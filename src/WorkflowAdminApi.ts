@@ -13,7 +13,7 @@ import type {
 /**
  * The read/write surface an editor needs, expressed as plain data and free of any transport.
  *
- * Deliberately not an HTTP router: the Adminizer canvas (`@nodeknit/app-workflow-admin`) maps
+ * Deliberately not an HTTP router: the Adminizer canvas (`src/routes.ts` in this package) maps
  * routes onto these methods, and a project with a different panel — or an MCP tool, or a test —
  * calls exactly the same ones. Executors never cross this boundary: a node type is described by
  * its schema and ports, never by its implementation.
