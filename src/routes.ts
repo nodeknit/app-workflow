@@ -36,7 +36,17 @@ function specFromBody(body: any): WorkflowSpec {
     active: body?.spec?.active,
     nodes: Array.isArray(body?.spec?.nodes) ? body.spec.nodes : [],
     edges: Array.isArray(body?.spec?.edges) ? body.spec.edges : [],
+    // Undefined and null differ here: absent leaves the binding as the provider stored it, null
+    // is an explicit "unbind". Anything else is passed through for the provider to interpret.
+    entity: body?.spec?.entity,
   };
+}
+
+/** `{ model, id }` as a record page posts it — enough for a provider to resolve its own row. */
+function entityFromBody(raw: any): { model?: string; id?: string } | undefined {
+  const model = str(raw?.model);
+  const id = str(raw?.id ?? raw?.entityId);
+  return model || id ? { model: model || undefined, id: id || undefined } : undefined;
 }
 
 export const workflowRoutes: AdminizerRouteMiddleware[] = [
@@ -46,14 +56,18 @@ export const workflowRoutes: AdminizerRouteMiddleware[] = [
     handler: async (req: any, res: any) => {
       try {
         if (req.query._method === 'list') {
-          return res.json({ data: { specs: await api().listSpecs() } });
+          return res.json({ data: { specs: await api().listSpecs(), providers: api().listProviders() } });
         }
         if (req.query._method === 'describe') {
           return res.json({ data: await api().describe() });
         }
+        // "The flows of this record" as a page of its own, so a host model's screen can link to a
+        // filtered list instead of teaching every such screen how to render one.
+        const model = str(req.query.model);
+        const entityFilter = model ? { model, entityId: str(req.query.entityId) } : undefined;
         return req.Inertia.render({
           component: 'module',
-          props: { moduleComponent: workflowModuleUrl('WorkflowList') },
+          props: { moduleComponent: workflowModuleUrl('WorkflowList'), entityFilter },
         });
       } catch (error) {
         return fail(res, error);
@@ -69,7 +83,10 @@ export const workflowRoutes: AdminizerRouteMiddleware[] = [
         const providerId = str(req.body?.providerId);
 
         if (method === 'create') {
-          const spec = await api().createSpec(providerId, { name: str(req.body?.name) || 'Новый воркфлоу' });
+          const spec = await api().createSpec(providerId, {
+            name: str(req.body?.name) || 'Новый воркфлоу',
+            entity: entityFromBody(req.body?.entity),
+          });
           return res.json({ data: { spec, url: workflowEditorPath(providerId, spec.id) } });
         }
         if (method === 'delete') {

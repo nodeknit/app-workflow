@@ -45,11 +45,24 @@ export interface WorkflowSpecSummary {
   canDelete: boolean;
 }
 
+/**
+ * A source of flows, as the list screen sees it. Reported separately from the specs because
+ * "where can I create one" cannot be read off the specs: with none stored yet the answer would be
+ * "nowhere", and the first flow could never be created from the panel.
+ */
+export interface WorkflowProviderSummary {
+  providerId: string;
+  providerName?: string;
+  /** Derived from what the provider implements, not from the user's rights. */
+  canCreate: boolean;
+}
+
 export interface WorkflowDescribeResponse {
   nodeTypes: NodeTypeDescriptor[];
   /** Catalogue for `trigger.event` configuration — whatever the host's emitter knows about. */
   events: WorkflowEventDescriptor[];
   specs: WorkflowSpecSummary[];
+  providers: WorkflowProviderSummary[];
 }
 
 export interface WorkflowSpecResponse {
@@ -78,7 +91,17 @@ export class WorkflowAdminApi {
       })),
       events: this.engine.eventBus.catalog(),
       specs: await this.listSpecs(),
+      providers: this.listProviders(),
     };
+  }
+
+  /** Every contributed spec provider, whether or not it holds a flow yet. */
+  listProviders(): WorkflowProviderSummary[] {
+    return this.engine.listSpecProviders().map((provider) => ({
+      providerId: provider.id,
+      providerName: provider.name,
+      canCreate: typeof provider.createSpec === 'function',
+    }));
   }
 
   async listSpecs(): Promise<WorkflowSpecSummary[]> {
@@ -130,7 +153,10 @@ export class WorkflowAdminApi {
     return this.engine.saveSpec(providerId, spec);
   }
 
-  async createSpec(providerId: string, input: { name: string }): Promise<WorkflowSpec> {
+  async createSpec(
+    providerId: string,
+    input: { name: string; entity?: WorkflowSpecEntity },
+  ): Promise<WorkflowSpec> {
     return this.engine.createSpec(providerId, input);
   }
 

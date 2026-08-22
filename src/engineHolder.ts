@@ -48,11 +48,19 @@ export class WorkflowEngineHolder {
     }
     this.host = host;
     this.hostContributor = appId;
+    // The engine is usually already built by the time a host layer mounts, so hand it over
+    // instead of only buffering for a construction that has happened. Logged because mount() has
+    // by then already warned that it started on the deny-all fallback.
+    this.engine?.setHost(host);
+    console.log(`[app-workflow] workflowHost installed by ${appId}`);
   }
 
   setStores(stores: { runStore?: unknown; dataStore?: unknown }, appId: string): void {
     if (stores.runStore) this.runStore = stores.runStore as WorkflowRunStore;
     if (stores.dataStore) this.dataStore = stores.dataStore as WorkflowDataStore;
+    // Like the host: the engine is normally already built when a host layer mounts, so the stores
+    // have to be handed over rather than only buffered for a construction that already happened.
+    this.engine?.setStores({ runStore: this.runStore, dataStore: this.dataStore });
     console.log(`[app-workflow] durable stores contributed by ${appId}`);
   }
 }

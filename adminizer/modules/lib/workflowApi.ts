@@ -78,6 +78,8 @@ export interface WorkflowSpec {
   active?: boolean;
   nodes: WorkflowNodeSpec[];
   edges: WorkflowEdgeSpec[];
+  /** Host record this flow belongs to; the editor only carries it back untouched. */
+  entity?: WorkflowSpecEntity;
 }
 
 export interface WorkflowSpecError {
@@ -109,10 +111,18 @@ export interface WorkflowRunRecord {
   nodeRuns: WorkflowNodeRunRecord[];
 }
 
+/** A source of flows. Reported apart from the specs so an empty list still offers "create". */
+export interface WorkflowProviderSummary {
+  providerId: string;
+  providerName?: string;
+  canCreate: boolean;
+}
+
 export interface WorkflowDescribeResponse {
   nodeTypes: NodeTypeDescriptor[];
   events: WorkflowEventDescriptor[];
   specs: WorkflowSpecSummary[];
+  providers: WorkflowProviderSummary[];
 }
 
 /**

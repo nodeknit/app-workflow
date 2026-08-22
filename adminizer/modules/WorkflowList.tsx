@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import axios from "axios";
 import { Badge, Button, Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle, Icon, toast } from "./lib/ui";
-import { editorUrl, LIST_URL, type WorkflowSpecSummary } from "./lib/workflowApi";
+import { editorUrl, LIST_URL, type WorkflowProviderSummary, type WorkflowSpecSummary } from "./lib/workflowApi";
 
 /**
  * The base screen: every flow the engine can see, whoever supplied it. Nothing here knows what a
@@ -10,15 +10,19 @@ import { editorUrl, LIST_URL, type WorkflowSpecSummary } from "./lib/workflowApi
  */
 const WorkflowList: React.FC<{ entityFilter?: { model: string; entityId: string } }> = ({ entityFilter }) => {
   const [specs, setSpecs] = useState<WorkflowSpecSummary[]>([]);
+  const [providers, setProviders] = useState<WorkflowProviderSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [creatingIn, setCreatingIn] = useState<string | null>(null);
+  /** `""` = все, `"-"` = без привязки, otherwise `model:id`. Ignored when `entityFilter` pins one. */
+  const [binding, setBinding] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
       const { data } = await axios.get(`${LIST_URL}?_method=list`);
       setSpecs(data?.data?.specs ?? []);
+      setProviders(data?.data?.providers ?? []);
       setError(null);
     } catch (err: any) {
       setError(err?.response?.data?.message ?? String(err));
@@ -34,7 +38,9 @@ const WorkflowList: React.FC<{ entityFilter?: { model: string; entityId: string 
   const create = async (providerId: string) => {
     setCreatingIn(providerId);
     try {
-      const { data } = await axios.post(LIST_URL, { _method: "create", providerId });
+      // A flow created from a record's page belongs to that record — otherwise "воркфлоу проекта"
+      // would produce a flow that immediately drops out of the list it was created from.
+      const { data } = await axios.post(LIST_URL, { _method: "create", providerId, entity: createEntity });
       window.location.href = data?.data?.url ?? LIST_URL;
     } catch (err: any) {
       const message = err?.response?.data?.message ?? String(err);
@@ -57,12 +63,34 @@ const WorkflowList: React.FC<{ entityFilter?: { model: string; entityId: string 
     }
   };
 
-  const visible = entityFilter
-    ? specs.filter((s) => s.entity?.model === entityFilter.model && String(s.entity?.id) === entityFilter.entityId)
-    : specs;
+  const bindingKey = (spec: WorkflowSpecSummary) =>
+    spec.entity?.model ? `${spec.entity.model}:${spec.entity.id ?? ""}` : "-";
 
-  // Providers that can create, so "новый воркфлоу" appears once per writable source.
-  const writableProviders = [...new Map(specs.filter((s) => s.canEdit).map((s) => [s.providerId, s])).values()];
+  const pinned = entityFilter ? `${entityFilter.model}:${entityFilter.entityId}` : "";
+  const active = pinned || binding;
+  const visible = active ? specs.filter((s) => bindingKey(s) === active) : specs;
+
+  /** Distinct bindings across all flows, for the dropdown — labels as their provider named them. */
+  const bindings = [...new Map(
+    specs.filter((s) => s.entity?.model).map((s) => [
+      bindingKey(s),
+      s.entity?.label ?? `${s.entity?.model} #${s.entity?.id}`,
+    ]),
+  ).entries()];
+  const unbound = specs.some((s) => !s.entity?.model);
+
+  /** What a new flow gets bound to: the pinned record, or whatever the filter is set to. */
+  const createEntity = (() => {
+    const source = pinned || binding;
+    if (!source || source === "-") return undefined;
+    const [model, ...rest] = source.split(":");
+    return { model, id: rest.join(":") };
+  })();
+
+  // Providers that can create, so "новый воркфлоу" appears once per writable source. Read from the
+  // provider list, never from the specs: with nothing stored yet there are no specs to infer a
+  // source from, and the first flow could then never be created here.
+  const writableProviders = providers.filter((p) => p.canCreate);
 
   return (
     <div className="space-y-6 p-4">
@@ -87,6 +115,20 @@ const WorkflowList: React.FC<{ entityFilter?: { model: string; entityId: string 
                 : `Новый воркфлоу${writableProviders.length > 1 ? ` (${provider.providerName ?? provider.providerId})` : ""}`}
             </Button>
           ))}
+          {!entityFilter && bindings.length > 0 && (
+            <select
+              className="h-8 rounded-md border px-2 text-sm"
+              value={binding}
+              onChange={(e) => setBinding(e.target.value)}
+              title="Показывать воркфлоу только одной записи"
+            >
+              <option value="">Все привязки</option>
+              {bindings.map(([key, label]) => (
+                <option key={key} value={key}>{label}</option>
+              ))}
+              {unbound && <option value="-">Без привязки</option>}
+            </select>
+          )}
           <Button variant="outline" size="sm" onClick={() => void load()}>
             <Icon name="RefreshCw" size={16} />
             Обновить
@@ -96,7 +138,9 @@ const WorkflowList: React.FC<{ entityFilter?: { model: string; entityId: string 
 
       {entityFilter && (
         <p className="text-muted-foreground text-sm">
-          Показаны воркфлоу записи <b>{entityFilter.model}</b> #{entityFilter.entityId}.{" "}
+          Показаны воркфлоу записи{" "}
+          <b>{visible[0]?.entity?.label ?? `${entityFilter.model} #${entityFilter.entityId}`}</b>; новый
+          воркфлоу создастся привязанным к ней.{" "}
           <a className="underline" href={LIST_URL}>показать все</a>
         </p>
       )}
@@ -111,8 +155,10 @@ const WorkflowList: React.FC<{ entityFilter?: { model: string; entityId: string 
       {!loading && visible.length === 0 && (
         <Card>
           <CardContent className="text-muted-foreground text-sm">
-            Пока ни одного воркфлоу. Источники спек подключаются коллекцией <code>workflowSpecProviders</code>;
-            если список пуст и кнопки создания нет — ни один слой их не поставляет.
+            {specs.length > 0
+              ? "У этой записи пока нет воркфлоу — создайте первый, он привяжется к ней."
+              : <>Пока ни одного воркфлоу. Источники графов подключаются коллекцией <code>workflowSpecProviders</code>;
+                  если кнопки создания нет — ни один слой их не поставляет.</>}
           </CardContent>
         </Card>
       )}

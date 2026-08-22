@@ -13,7 +13,9 @@ export { AppManagerEventBus } from './WorkflowEventBus';
 export { DefaultWorkflowHost } from './WorkflowHost';
 export { InMemoryDataStore, InMemoryRunStore } from './stores';
 export { validateWorkflowSpec } from './validation';
-export { getWorkflowEngine } from './engineHolder';
+// `workflowEngineHolder` is the assembly point a host binds an engine into — exported so a host's
+// tests can attach one, the way `AppWorkflow.mount()` does at runtime.
+export { getWorkflowEngine, workflowEngineHolder } from './engineHolder';
 export { workflowRoutes } from './routes';
 export { workflowEditorPath, workflowEntityPath, workflowModuleUrl } from './moduleUrl';
 export {

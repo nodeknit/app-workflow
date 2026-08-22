@@ -45,6 +45,12 @@ export interface WorkflowSpec {
   active?: boolean;
   nodes: WorkflowNodeSpec[];
   edges: WorkflowEdgeSpec[];
+  /**
+   * Which host record this flow belongs to, when it belongs to one. Travels with the graph so a
+   * flow created from a record's own page stays bound to it across saves; what "bound" means, and
+   * whether it is stored at all, is the provider's business — the engine never reads it as a scope.
+   */
+  entity?: WorkflowSpecEntity;
 }
 
 /**
@@ -87,7 +93,7 @@ export interface WorkflowSpecProvider {
   getSpec(specId: string): Promise<WorkflowSpec | null>;
   /** Persist an edited graph. The engine validates before calling and rebinds triggers after. */
   saveSpec?(spec: WorkflowSpec): Promise<WorkflowSpec>;
-  createSpec?(input: { name: string }): Promise<WorkflowSpec>;
+  createSpec?(input: { name: string; entity?: WorkflowSpecEntity }): Promise<WorkflowSpec>;
   deleteSpec?(specId: string): Promise<void>;
   /**
    * Optional: call the callback whenever a spec is created/updated/removed so the engine can

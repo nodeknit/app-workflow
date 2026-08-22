@@ -15,6 +15,7 @@ import type {
   WorkflowRunRecord,
   WorkflowRunStore,
   WorkflowSpec,
+  WorkflowSpecEntity,
   WorkflowSpecProvider,
   WorkflowSpecRef,
 } from './types';
@@ -78,6 +79,34 @@ export class WorkflowEngine {
     this.providers.delete(providerId);
   }
 
+  /**
+   * Install the host application's seam after construction.
+   *
+   * Mount order is not the engine's to choose: a host layer declares `app-workflow` among its
+   * dependencies, which means the engine mounts *first* and its `workflowHost` contribution lands
+   * afterwards. Without this the contribution was silently ignored and the deny-all fallback host
+   * stayed for the process's life — the same late-arrival problem `addSpecProvider` already solves.
+   */
+  setHost(host: WorkflowHost): void {
+    this.deps.host = host;
+  }
+
+  /**
+   * Install durable stores after construction — same late-arrival reason as `setHost`, and the
+   * reason it matters more: with the in-memory default a run parked in `waiting_external` is lost
+   * on restart, so a flow waiting for something slow (a pipeline, a person) never continues.
+   *
+   * Meant for boot, not for hot-swapping under active runs: whatever the previous store held is
+   * not migrated. `resume()` runs against the new store because its parked runs have never been
+   * looked at by this process.
+   */
+  setStores(stores: { runStore?: WorkflowRunStore; dataStore?: WorkflowDataStore }): void {
+    if (stores.runStore) this.deps.runStore = stores.runStore;
+    if (stores.dataStore) this.deps.dataStore = stores.dataStore;
+    void this.resume().catch((err) =>
+      this.deps.logger.error('Resume after store installation failed', { error: String(err) }));
+  }
+
   async listSpecs(): Promise<WorkflowSpecRef[]> {
     const refs: WorkflowSpecRef[] = [];
     for (const provider of this.providers.values()) {
@@ -92,6 +121,11 @@ export class WorkflowEngine {
 
   getSpecProvider(providerId: string): WorkflowSpecProvider | undefined {
     return this.providers.get(providerId);
+  }
+
+  /** The contributed providers themselves — a source with no flows in it is still a source. */
+  listSpecProviders(): WorkflowSpecProvider[] {
+    return [...this.providers.values()];
   }
 
   /**
@@ -113,7 +147,10 @@ export class WorkflowEngine {
     return saved;
   }
 
-  async createSpec(providerId: string, input: { name: string }): Promise<WorkflowSpec> {
+  async createSpec(
+    providerId: string,
+    input: { name: string; entity?: WorkflowSpecEntity },
+  ): Promise<WorkflowSpec> {
     const provider = this.requireWritableProvider(providerId, 'createSpec');
     const created = await provider.createSpec!(input);
     await this.rebindTriggers();
