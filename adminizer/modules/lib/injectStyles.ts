@@ -1,5 +1,10 @@
 // @ts-ignore — Vite returns the stylesheet as a string; the module is built by Vite, not tsc.
-import reactFlowCss from "@xyflow/react/dist/style.css?inline";
+// `?raw`, not `?inline`: when this package is installed as a dependency (which is how every host
+// but a local checkout gets it), Vite's `?inline` transform yields an empty string for a css file
+// resolved out of node_modules, and the canvas then ships with our own styles and none of React
+// Flow's — a black minimap, a stretched control bar and nodes laid out by the document flow. `?raw`
+// reads the file the same way from either location; the only cost is that the css is not minified.
+import reactFlowCss from "@xyflow/react/dist/style.css?raw";
 
 /**
  * An Adminizer module is served as a single standalone ES bundle: the panel loads one `.js` and
