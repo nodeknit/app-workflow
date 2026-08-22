@@ -31,6 +31,10 @@ export interface NodeTypeDescriptor {
   /** A config editor the owning layer ships as its own bundle; see components/RemoteNodeForm. */
   ui?: { module: string; css?: string };
   permission?: string;
+  /** Configuration guide written by the module that registered this type. */
+  docs?: string;
+  /** The same text as an article of the documentation viewer. */
+  docsId?: string;
 }
 
 export interface WorkflowEventDescriptor {

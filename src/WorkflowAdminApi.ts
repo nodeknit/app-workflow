@@ -31,6 +31,14 @@ export interface NodeTypeDescriptor {
   /** Custom config editor to load instead of the generated form; see `NodeTypeDefinition.ui`. */
   ui?: { module: string; css?: string };
   permission?: string;
+  /**
+   * The node's own configuration guide (markdown), as its module wrote it. Carried here so the
+   * canvas can show it beside the form and an agent gets it in the same call as the schema —
+   * the panel's documentation viewer serves the same text as `workflow.<type>`.
+   */
+  docs?: string;
+  /** Id of that article in the documentation subsystem, when the node brought one. */
+  docsId?: string;
 }
 
 export interface WorkflowSpecSummary {
@@ -72,6 +80,13 @@ export interface WorkflowSpecResponse {
   runs: WorkflowRunRecord[];
 }
 
+/** `NodeTypeDefinition.docs` accepts a bare markdown string or the full shape; this reads both. */
+function docsBodyOf(def: { docs?: string | { body: string } }): string | undefined {
+  if (!def.docs) return undefined;
+  const body = typeof def.docs === 'string' ? def.docs : def.docs.body;
+  return body?.trim() ? body : undefined;
+}
+
 export class WorkflowAdminApi {
   constructor(private readonly engine: WorkflowEngine) {}
 
@@ -88,6 +103,8 @@ export class WorkflowAdminApi {
         configSchema: def.configSchema,
         ui: def.ui,
         permission: def.permission,
+        docs: docsBodyOf(def),
+        docsId: def.docs ? `workflow${'.'}${def.type}` : undefined,
       })),
       events: this.engine.eventBus.catalog(),
       specs: await this.listSpecs(),

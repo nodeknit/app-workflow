@@ -1,4 +1,5 @@
 import React from "react";
+import NodeDocs from "./NodeDocs";
 import RemoteNodeForm from "./RemoteNodeForm";
 import { BooleanInput, JsonInput, NumberInput, SelectInput, StringInput } from "./inputs";
 import { Badge, Button, Icon, Separator } from "../lib/ui";
@@ -88,6 +89,9 @@ export const PropertyEditor: React.FC<Props> = ({
         <p className="text-muted-foreground text-xs">
           id: <code>{node.id}</code> · тип: <code>{node.type}</code>
         </p>
+        {/* The node's own guide, written by the module that registered it. Collapsed: it is
+            reference material beside a form, not something to scroll past on every selection. */}
+        {descriptor?.docs && <NodeDocs markdown={descriptor.docs} docsId={descriptor.docsId} />}
       </header>
 
       {problems.length > 0 && (

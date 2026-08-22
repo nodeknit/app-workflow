@@ -190,10 +190,38 @@ export interface TriggerNodeBinder {
  * Registration of one node type — contributed through the `workflowNodes` collection.
  * Exactly one of `executor` / `external` / `trigger` must be present, matching `kind`.
  */
+/**
+ * How to configure one node type, written by whoever registers it. The module that contributes a
+ * node contributes its documentation with it — the engine knows nothing about what any node does,
+ * so nobody else *can* write this, and a node whose docs live in another repository drifts from
+ * its own `configSchema` within a release or two.
+ *
+ * The engine only carries it: `AppWorkflow` collects the bodies of every registered type into one
+ * documentation provider and contributes it upward to the panel's documentation subsystem (viewer,
+ * search, assistant skills), and `WorkflowAdminApi.describe()` hands the same text to the canvas
+ * and to whatever asks over MCP.
+ */
+export interface NodeDocumentation {
+  /** Markdown body. Headings start at `##` — the article's `#` is generated from `title`. */
+  body: string;
+  /** Article title; defaults to the node type's `name`. */
+  title?: string;
+  /** Extra search keywords on top of the type, name and category. */
+  keywords?: string[];
+  /** Locale `body` is written in. @default 'en' */
+  locale?: string;
+}
+
 export interface NodeTypeDefinition {
   type: string;
   name: string;
   description?: string;
+  /**
+   * Configuration guide for this node type — a markdown string, or a `NodeDocumentation` when the
+   * title, keywords or locale matter. `description` stays the one-line palette caption; this is
+   * the article behind it.
+   */
+  docs?: string | NodeDocumentation;
   /** Palette grouping in the editor. */
   category?: string;
   kind: NodeKind;

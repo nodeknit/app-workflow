@@ -21,6 +21,14 @@ function isNodeType(item: unknown): item is NodeTypeDefinition {
 }
 
 export class WorkflowNodeCollectionHandler extends AbstractCollectionHandler {
+  /**
+   * Told about every change of the palette, so the documentation assembled from the node types
+   * can drop the panel's cache: a module mounted at runtime brings its articles with it.
+   */
+  constructor(private readonly onPaletteChanged?: () => void) {
+    super();
+  }
+
   async process(_appManager: AppManager, data: CollectionItem[]): Promise<void> {
     for (const { appId, item } of data ?? []) {
       if (!isNodeType(item)) {
@@ -28,14 +36,17 @@ export class WorkflowNodeCollectionHandler extends AbstractCollectionHandler {
         continue;
       }
       nodeRegistry.register(item);
-      console.log(`[app-workflow] node type "${item.type}" (${item.kind}) registered by ${appId}`);
+      const documented = item.docs ? ', с документацией' : '';
+      console.log(`[app-workflow] node type "${item.type}" (${item.kind}) registered by ${appId}${documented}`);
     }
+    this.onPaletteChanged?.();
   }
 
   async unprocess(_appManager: AppManager, data: CollectionItem[]): Promise<void> {
     for (const { item } of data ?? []) {
       if (isNodeType(item)) nodeRegistry.unregister(item.type);
     }
+    this.onPaletteChanged?.();
   }
 }
 

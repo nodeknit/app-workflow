@@ -1,4 +1,5 @@
-export { AppWorkflow } from './AppWorkflow';
+export { AppWorkflow, WORKFLOW_DOCS_SECTION, WORKFLOW_DOCS_TOKEN } from './AppWorkflow';
+export { NodeTypeDocumentation } from './docs/NodeTypeDocumentation';
 export { WorkflowEngine } from './WorkflowEngine';
 export type { WorkflowEngineOptions } from './WorkflowEngine';
 export { NodeRegistry, nodeRegistry } from './NodeRegistry';

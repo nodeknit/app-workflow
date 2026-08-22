@@ -9,11 +9,21 @@ import {
   WorkflowSpecProviderCollectionHandler,
   WorkflowStoreCollectionHandler,
 } from './collections';
+import { NodeTypeDocumentation } from './docs/NodeTypeDocumentation';
 import { workflowEngineHolder } from './engineHolder';
 import { nodeRegistry } from './NodeRegistry';
 import { workflowRoutes } from './routes';
 import { InMemoryDataStore, InMemoryRunStore } from './stores';
 import type { WorkflowLogger } from './types';
+
+/** Grouping of the palette's articles in the documentation viewer. */
+export const WORKFLOW_DOCS_SECTION = 'Воркфлоу';
+
+/**
+ * Access token of the whole documentation source. Module-wide on purpose — see the `documentation`
+ * collection below. Registered in `mount()` when a panel is present.
+ */
+export const WORKFLOW_DOCS_TOKEN = 'documentation-workflow';
 
 /** App-manager setting slot (env `WORKFLOW_NODE_TIMEOUT_MS` wins over the stored value). */
 export class WorkflowNodeTimeoutSetting {
@@ -43,6 +53,34 @@ export class AppWorkflow extends AbstractApp {
   @Collection
   settings: any[] = [WorkflowNodeTimeoutSetting];
 
+  /**
+   * The palette's documentation, assembled from the node types themselves and contributed upward
+   * to the panel's documentation subsystem: whoever registers a node registers its article with
+   * it (`NodeTypeDefinition.docs`), and the viewer, the search and the assistant's documentation
+   * skills then serve it like any other. An id here is the node type itself — `workflow.` plus the
+   * type, e.g. `workflow.agentiz.task.match` — so a link to a node's article can be written from
+   * the type alone.
+   *
+   * One access token for the whole source, not one per node: reading how the palette is configured
+   * is a property of having this module, and per-article rights would only ask the same question
+   * a dozen times. A host that never registers the token keeps the articles admin-only, which is
+   * the safe direction.
+   */
+  readonly nodeDocumentation = new NodeTypeDocumentation(nodeRegistry, {
+    section: WORKFLOW_DOCS_SECTION,
+    defaultLocale: 'ru',
+  });
+
+  @Collection
+  documentation: Array<Record<string, unknown>> = [
+    {
+      provider: this.nodeDocumentation,
+      namespace: 'workflow',
+      section: WORKFLOW_DOCS_SECTION,
+      accessRightsToken: WORKFLOW_DOCS_TOKEN,
+    },
+  ];
+
   /** `/dashboard/workflows` (list) and `/dashboard/workflow` (editor). */
   @Collection
   adminizerMiddlewares: AdminizerRouteMiddleware[] = workflowRoutes;
@@ -50,7 +88,7 @@ export class AppWorkflow extends AbstractApp {
   private engine?: WorkflowEngine;
 
   @CollectionHandler('workflowNodes')
-  nodeHandler = new WorkflowNodeCollectionHandler();
+  nodeHandler = new WorkflowNodeCollectionHandler(() => this.nodeDocumentation.notifyChanged());
 
   @CollectionHandler('workflowSpecProviders')
   specProviderHandler = new WorkflowSpecProviderCollectionHandler(workflowEngineHolder());
@@ -96,8 +134,31 @@ export class AppWorkflow extends AbstractApp {
     holder.attach(this.engine);
     await this.engine.resume();
     await this.engine.rebindTriggers();
-    logger.info(`ready. Node types: ${nodeRegistry.list().length}`);
+    // The token the documentation source names has to exist, or every article stays admin-only —
+    // the subsystem never creates tokens for anybody. Registered here rather than declared as
+    // data because it needs the adminizer instance, and skipped without a complaint when the
+    // panel is absent: this app is expected to run headless.
+    this.registerDocumentationToken(logger);
+
+    const documented = nodeRegistry.list().filter((def) => def.docs).length;
+    logger.info(`ready. Node types: ${nodeRegistry.list().length} (документировано: ${documented})`);
     logger.info('canvas at /dashboard/workflows (list) and /dashboard/workflow (editor)');
+  }
+
+  private registerDocumentationToken(logger: WorkflowLogger): void {
+    try {
+      const adminizer = (this.appManager.appStorage?.get('app-adminizer')?.appInstance as
+        | { adminizer?: { accessRightsHelper?: { registerToken(token: Record<string, unknown>): void } } }
+        | undefined)?.adminizer;
+      adminizer?.accessRightsHelper?.registerToken({
+        id: WORKFLOW_DOCS_TOKEN,
+        name: 'Workflow documentation',
+        description: 'Read the documentation of the workflow palette (all node types)',
+        department: 'Documentation',
+      });
+    } catch (error) {
+      logger.warn(`could not register the documentation token: ${(error as Error)?.message ?? error}`);
+    }
   }
 
   async unmount(): Promise<void> {
