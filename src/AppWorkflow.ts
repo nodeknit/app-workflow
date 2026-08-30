@@ -12,9 +12,10 @@ import {
 import { NodeTypeDocumentation } from './docs/NodeTypeDocumentation';
 import { workflowEngineHolder } from './engineHolder';
 import { nodeRegistry } from './NodeRegistry';
+import { cronTriggerNode } from './nodes/cronTrigger';
 import { workflowRoutes } from './routes';
 import { InMemoryDataStore, InMemoryRunStore } from './stores';
-import type { WorkflowLogger } from './types';
+import type { NodeTypeDefinition, WorkflowLogger } from './types';
 
 /** Grouping of the palette's articles in the documentation viewer. */
 export const WORKFLOW_DOCS_SECTION = 'Воркфлоу';
@@ -80,6 +81,18 @@ export class AppWorkflow extends AbstractApp {
       accessRightsToken: WORKFLOW_DOCS_TOKEN,
     },
   ];
+
+  /**
+   * The engine's own palette entry, contributed through the same collection every host uses — a
+   * node registered by a private path would be invisible to the handler that also writes the
+   * documentation and the canvas listing.
+   *
+   * Exactly one type belongs here, and the rule for what may join it is narrow: a node that
+   * needs no knowledge of any domain. `trigger.cron` qualifies because time is the same fact
+   * everywhere; anything that reads a record belongs to whoever owns that record.
+   */
+  @Collection
+  workflowNodes: NodeTypeDefinition[] = [cronTriggerNode];
 
   /** `/dashboard/workflows` (list) and `/dashboard/workflow` (editor). */
   @Collection
