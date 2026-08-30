@@ -62,9 +62,35 @@ export function validateWorkflowSpec(
     incoming.set(to.id, (incoming.get(to.id) ?? 0) + 1);
   }
 
-  // No fan-in in v1: at most one incoming edge per node.
-  for (const [nodeId, count] of incoming) {
-    if (count > 1) errors.push({ nodeId, message: `Node "${nodeId}" has ${count} incoming edges; fan-in is not supported` });
+  // Fan-in is allowed: two branches (e.g. two trigger inputs, or two failure paths) may converge
+  // on one node. A run only ever walks one path, so the shared node still executes once per run —
+  // `incoming` above is kept only for the trigger-node check.
+
+  // Fan-out is *not* allowed: `WorkflowEngine.advance()` keeps its queue of not-yet-executed
+  // successors in a local variable, and that queue is dropped the moment a branch parks in an
+  // `external`/`defer` node — so a second edge out of the same port would silently never run once
+  // its sibling suspends. Group edges by (source node, effective output port): two edges from
+  // *different* ports (e.g. `succeeded` vs `failed`) fire on different outcomes and are not
+  // fan-out; two edges from the *same* port are.
+  const outgoing = new Map<string, { nodeId: string; port: string; count: number }>();
+  for (const edge of spec.edges) {
+    const from = byId.get(edge.from);
+    if (!from) continue;
+    const fromDef = registry.get(from.type);
+    const defaultPort = fromDef?.ports.outputs[0];
+    const port = edge.fromPort ?? defaultPort ?? '';
+    const key = `${edge.from}\u0000${port}`;
+    const entry = outgoing.get(key);
+    if (entry) entry.count += 1;
+    else outgoing.set(key, { nodeId: edge.from, port, count: 1 });
+  }
+  for (const { nodeId, port, count } of outgoing.values()) {
+    if (count > 1) {
+      errors.push({
+        nodeId,
+        message: `Node "${nodeId}" has ${count} outgoing edges from port "${port}"; fan-out is not supported`,
+      });
+    }
   }
 
   // Acyclicity (Kahn). Only run when the endpoints all resolved.

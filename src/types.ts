@@ -109,7 +109,12 @@ export interface WorkflowSpecProvider {
 export type NodeKind = 'trigger' | 'server' | 'external';
 
 export interface NodePorts {
-  /** Triggers have 0 inputs, everything else 1 (no fan-in in v1). */
+  /**
+   * Triggers have 0 inputs, everything else 1 input *port* — that says nothing about how many
+   * edges may target it. Fan-in (two branches converging on one node) is allowed by
+   * `validateWorkflowSpec`; fan-out (two edges from the same output port) is not, see the comment
+   * there.
+   */
   inputs: 0 | 1;
   /** Output port names in order; single-output nodes declare `['out']`. */
   outputs: string[];
