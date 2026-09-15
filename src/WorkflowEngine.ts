@@ -70,8 +70,7 @@ export class WorkflowEngine {
     this.rebindScheduled = true;
     setTimeout(() => {
       this.rebindScheduled = false;
-      void this.rebindTriggers().catch((err) =>
-        this.deps.logger.error('Trigger rebind failed', { error: String(err) }));
+      this.detach(this.rebindTriggers(), 'Trigger rebind failed');
     }, 0).unref?.();
   }
 
@@ -103,8 +102,7 @@ export class WorkflowEngine {
   setStores(stores: { runStore?: WorkflowRunStore; dataStore?: WorkflowDataStore }): void {
     if (stores.runStore) this.deps.runStore = stores.runStore;
     if (stores.dataStore) this.deps.dataStore = stores.dataStore;
-    void this.resume().catch((err) =>
-      this.deps.logger.error('Resume after store installation failed', { error: String(err) }));
+    this.detach(this.resume(), 'Resume after store installation failed');
   }
 
   async listSpecs(): Promise<WorkflowSpecRef[]> {
@@ -287,8 +285,17 @@ export class WorkflowEngine {
     };
     await this.deps.runStore.create(run);
     // Fire-and-forget on purpose: a trigger's fire() must not wait for the whole graph.
-    void this.advance(run, spec, this.successorsOf(spec, startNodeId, undefined), run.msg)
-      .catch((err) => this.failRun(run, String(err)));
+    //
+    // Two handlers rather than one, and the second is not decoration: `failRun` writes to the run
+    // store, so the very failure that ends a walk — the store being unreachable — is also what
+    // makes recording it impossible. Left to `.catch(failRun)` alone that rejection had nobody
+    // left to go to, and since Node 15 an unhandled rejection ends the **process**: one broken
+    // flow took the whole server with it.
+    this.detach(
+      this.advance(run, spec, this.successorsOf(spec, startNodeId, undefined), run.msg)
+        .catch((err) => this.failRun(run, String(err))),
+      `Workflow run ${run.id} of spec "${specId}" could not be marked failed`,
+    );
     return run;
   }
 
@@ -342,6 +349,31 @@ export class WorkflowEngine {
   }
 
   // -- internals ------------------------------------------------------------
+
+  /**
+   * Hand a promise nobody is waiting for to the handler of last resort.
+   *
+   * The engine detaches work in four places, and each of them is deliberate: the graph walk a
+   * trigger must not wait for, the coalesced rebind, the resume after durable stores arrive, and a
+   * deferred run's timer. What they have in common is that a rejection there has nowhere left to
+   * go — and since Node 15 a rejection with nowhere to go ends the **process**, so a detached
+   * promise is the one place in this file where "it throws" and "the server dies" are the same
+   * sentence. Hence one helper instead of a handler written per site: it reports and returns, and
+   * it awaits nothing, so it cannot itself become the rejection it was installed to absorb.
+   *
+   * Not a silent swallow: an engine that loses a flow without a word is worse than a noisy one,
+   * which is why the only thing allowed to disappear here is a failure of the logger itself —
+   * the logger belongs to the host, and there is nothing left to report a broken one *to*.
+   */
+  private detach(work: Promise<unknown>, what: string): void {
+    void work.catch((err) => {
+      try {
+        this.deps.logger.error(what, { error: String(err) });
+      } catch {
+        console.error(`[app-workflow] ${what}: ${String(err)}`);
+      }
+    });
+  }
 
   private defaultStartNode(spec: WorkflowSpec): string | undefined {
     const withIncoming = new Set(spec.edges.map((e) => e.to));
@@ -449,8 +481,7 @@ export class WorkflowEngine {
     this.clearDeferTimer(run.id);
     const delay = Math.max(0, (run.waitingUntil?.getTime() ?? 0) - this.deps.host.now().getTime());
     const timer = setTimeout(() => {
-      void this.resumeDeferred(run.id).catch((err) =>
-        this.deps.logger.error(`Deferred run ${run.id} failed to resume`, { error: String(err) }));
+      this.detach(this.resumeDeferred(run.id), `Deferred run ${run.id} failed to resume`);
     }, delay);
     timer.unref?.();
     this.deferTimers.set(run.id, timer);
