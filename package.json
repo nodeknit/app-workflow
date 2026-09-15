@@ -16,7 +16,7 @@
     }
   },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node ./scripts/appendJsExtension.mjs",
     "package:prepare": "node ./scripts/prepare-package.mjs",
     "package:version": "node ./scripts/version-package.mjs"
   },
