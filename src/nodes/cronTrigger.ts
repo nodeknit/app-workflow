@@ -28,6 +28,32 @@ export interface CronSchedule {
   periodMs: number;
   /** For `daily`: minutes past local midnight. */
   minuteOfDay?: number;
+  /**
+   * For `daily`: the local days it may fire on, as `Date#getDay()` numbers (0 = воскресенье),
+   * ascending. Absent = every day — the only reading a node saved before the field existed has.
+   */
+  weekdays?: number[];
+}
+
+/** Every spelling a person types into «По дням недели», mapped onto `Date#getDay()`. */
+const WEEKDAY_NAMES: Record<string, number> = {
+  вс: 0, пн: 1, вт: 2, ср: 3, чт: 4, пт: 5, сб: 6,
+  sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6,
+  // ISO numbering, Monday first, which is how a calendar here is read; 0 is accepted as Sunday too.
+  '1': 1, '2': 2, '3': 3, '4': 4, '5': 5, '6': 6, '7': 0, '0': 0,
+};
+
+/** `"ср"`, `"пн, пт"`, `"wed"`, `"3"` → sorted days; `undefined` for empty, `null` for nonsense. */
+function parseWeekdays(raw: unknown): number[] | undefined | null {
+  const text = String(raw ?? '').trim().toLowerCase();
+  if (!text) return undefined;
+  const days = new Set<number>();
+  for (const token of text.split(/[\s,;]+/).filter(Boolean)) {
+    const day = WEEKDAY_NAMES[token] ?? WEEKDAY_NAMES[token.slice(0, 3)] ?? WEEKDAY_NAMES[token.slice(0, 2)];
+    if (day === undefined) return null;
+    days.add(day);
+  }
+  return [...days].sort((a, b) => a - b);
 }
 
 /**
@@ -39,13 +65,22 @@ export interface CronSchedule {
  */
 export function parseCronConfig(config: Record<string, unknown>): CronSchedule | null {
   const dailyAt = String(config.dailyAt ?? '').trim();
+  const weekdays = parseWeekdays(config.weekdays);
+  // Days without a time have no moment to fire at, and an interval cannot honour a weekday without
+  // pretending to be a different schedule — so both are "not configured", never a guess.
+  if (weekdays === null || (weekdays && !dailyAt)) return null;
   if (dailyAt) {
     const match = /^(\d{1,2}):(\d{2})$/.exec(dailyAt);
     if (!match) return null;
     const hours = Number(match[1]);
     const minutes = Number(match[2]);
     if (hours > 23 || minutes > 59) return null;
-    return { kind: 'daily', periodMs: DAY_MS, minuteOfDay: hours * 60 + minutes };
+    return {
+      kind: 'daily',
+      periodMs: DAY_MS,
+      minuteOfDay: hours * 60 + minutes,
+      ...(weekdays && weekdays.length < 7 ? { weekdays } : {}),
+    };
   }
   const everyMinutes = Number(config.everyMinutes ?? NaN);
   if (!Number.isFinite(everyMinutes) || everyMinutes < 1) return null;
@@ -63,18 +98,32 @@ export function parseCronConfig(config: Record<string, unknown>): CronSchedule |
  */
 export function msUntilNext(schedule: CronSchedule, now: Date): number {
   if (schedule.kind === 'interval') return schedule.periodMs;
-  const target = new Date(now);
-  target.setHours(0, 0, 0, 0);
-  target.setMinutes(schedule.minuteOfDay ?? 0);
-  let delay = target.getTime() - now.getTime();
-  while (delay <= 0) delay += DAY_MS;
-  return delay;
+  if (!schedule.weekdays) {
+    const target = new Date(now);
+    target.setHours(0, 0, 0, 0);
+    target.setMinutes(schedule.minuteOfDay ?? 0);
+    let delay = target.getTime() - now.getTime();
+    while (delay <= 0) delay += DAY_MS;
+    return delay;
+  }
+  // Walk calendar days rather than adding 24h: across a DST change a week is not 7 × 24 hours, and
+  // «в среду в 09:00» must stay 09:00 on the wall clock.
+  for (let offset = 0; offset <= 7; offset += 1) {
+    const target = new Date(now);
+    target.setDate(target.getDate() + offset);
+    target.setHours(0, 0, 0, 0);
+    target.setMinutes(schedule.minuteOfDay ?? 0);
+    if (target.getTime() > now.getTime() && schedule.weekdays.includes(target.getDay())) {
+      return target.getTime() - now.getTime();
+    }
+  }
+  return 7 * DAY_MS;
 }
 
 export const cronTriggerNode: NodeTypeDefinition = {
   type: 'trigger.cron',
   name: 'По расписанию',
-  description: 'Запускает флоу через равные промежутки или раз в сутки в заданное время',
+  description: 'Запускает флоу через равные промежутки или в заданное время — каждый день или по дням недели',
   category: 'Триггеры',
   kind: 'trigger',
   ports: { inputs: 0, outputs: ['out'] },
@@ -95,6 +144,9 @@ export const cronTriggerNode: NodeTypeDefinition = {
       '- `Раз в сколько минут` — простой интервал. Минимум 1 минута, максимум сутки.',
       '- `Ежедневно в` — время в формате `ЧЧ:ММ` по времени сервера. Если заполнено, интервал',
       '  игнорируется.',
+      '- `По дням недели` — только вместе с «Ежедневно в»: в какие дни срабатывать. Через запятую:',
+      '  `ср`, `пн, пт`, `wed`, или номера `1`–`7` (1 = понедельник). Пусто = каждый день.',
+      '  «Раз в неделю в среду в 09:00» — это `Ежедневно в: 09:00` и `По дням недели: ср`.',
       '',
       'Пустой или неразборчивый конфиг — это не ошибка сохранения: узел просто не привязывается,',
       'и в лог уходит предупреждение. Так недорисованный граф не роняет привязку остальных.',
@@ -129,6 +181,11 @@ export const cronTriggerNode: NodeTypeDefinition = {
         title: 'Ежедневно в',
         description: 'Время по часам сервера, в формате ЧЧ:ММ — например 03:30. Имеет приоритет над интервалом',
       },
+      weekdays: {
+        type: 'string',
+        title: 'По дням недели',
+        description: 'Только вместе с «Ежедневно в». Через запятую: ср, пн, пт или 1–7 (1 = понедельник). Пусто = каждый день',
+      },
     },
   },
   trigger: {
@@ -142,7 +199,7 @@ export const cronTriggerNode: NodeTypeDefinition = {
       if (!schedule) {
         console.warn(
           `[app-workflow] cron trigger ${ctx.listenerKey} is not configured`
-          + ' (fill everyMinutes or dailyAt); not bound',
+          + ' (fill everyMinutes or dailyAt; weekdays need dailyAt); not bound',
         );
         return;
       }

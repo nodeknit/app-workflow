@@ -72,6 +72,35 @@ describe('msUntilNext', () => {
   });
 });
 
+describe('weekdays', () => {
+  it('a node saved before the field existed reads exactly as before', () => {
+    expect(parseCronConfig({ dailyAt: '09:00' })).toEqual({ kind: 'daily', periodMs: 24 * 60 * 60_000, minuteOfDay: 540 });
+    expect(parseCronConfig({ dailyAt: '09:00', weekdays: '' })).toEqual(parseCronConfig({ dailyAt: '09:00' }));
+  });
+
+  it('reads Russian, English and ISO numbers alike; all seven days is every day', () => {
+    expect(parseCronConfig({ dailyAt: '09:00', weekdays: 'ср' })?.weekdays).toEqual([3]);
+    expect(parseCronConfig({ dailyAt: '09:00', weekdays: 'Пн, пт' })?.weekdays).toEqual([1, 5]);
+    expect(parseCronConfig({ dailyAt: '09:00', weekdays: 'wednesday' })?.weekdays).toEqual([3]);
+    expect(parseCronConfig({ dailyAt: '09:00', weekdays: '7 3' })?.weekdays).toEqual([0, 3]);
+    expect(parseCronConfig({ dailyAt: '09:00', weekdays: '1,2,3,4,5,6,7' })?.weekdays).toBeUndefined();
+  });
+
+  it('refuses days without a time and words it cannot read, instead of guessing', () => {
+    expect(parseCronConfig({ everyMinutes: 60, weekdays: 'ср' })).toBeNull();
+    expect(parseCronConfig({ dailyAt: '09:00', weekdays: 'среда, завтра' })).toBeNull();
+  });
+
+  it('waits for the next Wednesday, and for today when the time is still ahead', () => {
+    const wed = parseCronConfig({ dailyAt: '09:00', weekdays: 'ср' })!;
+    // 2026-11-16 is a Monday.
+    expect(msUntilNext(wed, new Date(2026, 10, 16, 11, 0))).toBe((2 * 24 - 2) * 60 * 60_000);
+    expect(msUntilNext(wed, new Date(2026, 10, 18, 8, 0))).toBe(60 * 60_000);
+    // Just past the moment on a Wednesday: a whole week, not zero and not a day.
+    expect(msUntilNext(wed, new Date(2026, 10, 18, 9, 0))).toBe(7 * 24 * 60 * 60_000);
+  });
+});
+
 describe('cron trigger binding', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => {
