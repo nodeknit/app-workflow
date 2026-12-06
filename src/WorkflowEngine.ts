@@ -64,6 +64,16 @@ export class WorkflowEngine {
     this.scheduleRebind();
   }
 
+  /**
+   * A layer contributing a **trigger** type mounts after the engine, and `rebindTriggers` skips a
+   * node whose type it does not know yet — silently, since a missing type is also what a disabled
+   * layer looks like. Without this the flows using that trigger stay unarmed until somebody saves
+   * or re-activates them, on every restart.
+   */
+  nodeTypesChanged(): void {
+    this.scheduleRebind();
+  }
+
   /** Coalesce the rebinds several providers arriving together would each ask for. */
   private scheduleRebind(): void {
     if (this.rebindScheduled || this.stopped) return;

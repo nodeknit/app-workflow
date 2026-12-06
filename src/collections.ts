@@ -1,7 +1,7 @@
 import { AbstractCollectionHandler } from '@nodeknit/app-manager';
 import type { AppManager, CollectionItem } from '@nodeknit/app-manager';
 import { nodeRegistry } from './NodeRegistry';
-import type { WorkflowEngineHolder } from './engineHolder';
+import { workflowEngineHolder, type WorkflowEngineHolder } from './engineHolder';
 import type { NodeTypeDefinition, WorkflowHost, WorkflowSpecProvider } from './types';
 
 /**
@@ -30,23 +30,31 @@ export class WorkflowNodeCollectionHandler extends AbstractCollectionHandler {
   }
 
   async process(_appManager: AppManager, data: CollectionItem[]): Promise<void> {
+    let triggers = false;
     for (const { appId, item } of data ?? []) {
       if (!isNodeType(item)) {
         console.warn(`[app-workflow] ${appId} contributed an invalid workflowNodes item, skipped`);
         continue;
       }
       nodeRegistry.register(item);
+      triggers ||= item.kind === 'trigger';
       const documented = item.docs ? ', с документацией' : '';
       console.log(`[app-workflow] node type "${item.type}" (${item.kind}) registered by ${appId}${documented}`);
     }
     this.onPaletteChanged?.();
+    // Before the engine exists there is nothing to rebind: its own startup rebind sees the type.
+    if (triggers) workflowEngineHolder().get()?.nodeTypesChanged();
   }
 
   async unprocess(_appManager: AppManager, data: CollectionItem[]): Promise<void> {
+    let triggers = false;
     for (const { item } of data ?? []) {
-      if (isNodeType(item)) nodeRegistry.unregister(item.type);
+      if (!isNodeType(item)) continue;
+      nodeRegistry.unregister(item.type);
+      triggers ||= item.kind === 'trigger';
     }
     this.onPaletteChanged?.();
+    if (triggers) workflowEngineHolder().get()?.nodeTypesChanged();
   }
 }
 
