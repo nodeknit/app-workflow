@@ -294,6 +294,13 @@ export interface WorkflowHost {
   notify(event: { type: string; message: string; meta?: Record<string, unknown> }): Promise<void>;
   /** Clock indirection for tests. */
   now(): Date;
+  /**
+   * Optional: the config a node actually runs with, given the one stored in the graph — e.g.
+   * `{{vars.quietMinutes}}` resolved from settings a person can change without editing the graph.
+   * Called right before a node executes and when a trigger is bound. Absent = the stored config,
+   * unchanged. A host that fails here must return the stored config rather than throw.
+   */
+  resolveConfig?(spec: { id: string; providerId?: string }, nodeId: string, config: Record<string, unknown>): Promise<Record<string, unknown>>;
 }
 
 // ---------------------------------------------------------------------------

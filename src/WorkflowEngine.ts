@@ -227,7 +227,7 @@ export class WorkflowEngine {
           listenerKey: `flow:${spec.id}:${node.id}`,
           specId: spec.id,
           nodeId: node.id,
-          config: node.config ?? {},
+          config: await this.configOf(spec.id, ref.providerId, node.id, node.config ?? {}),
           eventBus: this.deps.eventBus,
           host: this.deps.host,
           fire: async (msg) => { await this.start(ref.providerId, spec.id, { trigger: node.id, msg }); },
@@ -413,7 +413,7 @@ export class WorkflowEngine {
       run.nodeRuns.push({ nodeId, type: node.type, status: 'running', startedAt: this.deps.host.now() });
       await this.deps.runStore.update(run);
       const nodeRun = run.nodeRuns[run.nodeRuns.length - 1];
-      const ctx = this.buildContext(run, node.id, node.config ?? {}, input);
+      const ctx = this.buildContext(run, node.id, await this.configOf(run.specId, run.providerId, node.id, node.config ?? {}), input);
 
       if (def.kind === 'external' && def.external) {
         run.externalRef = await def.external.dispatch(ctx);
@@ -467,6 +467,25 @@ export class WorkflowEngine {
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+
+  /** The stored config through the host's `resolveConfig`, if it has one; never throws. */
+  private async configOf(specId: string, providerId: string, nodeId: string, config: Record<string, unknown>): Promise<Record<string, unknown>> {
+    if (!this.deps.host.resolveConfig) return config;
+    try {
+      return await this.deps.host.resolveConfig({ id: specId, providerId }, nodeId, config);
+    } catch (err) {
+      this.deps.logger.warn(`Config of node ${nodeId} in ${specId} not resolved, stored config used`, { error: String(err) });
+      return config;
+    }
+  }
+
+  /**
+   * Re-read every trigger's config — what a host calls after something `resolveConfig` reads has
+   * changed (a cron interval that is now a variable).
+   */
+  configChanged(): void {
+    this.scheduleRebind();
   }
 
   private buildContext(run: WorkflowRunRecord, nodeId: string, config: Record<string, unknown>, msg: WorkflowMsg): NodeContext {
